@@ -11,18 +11,21 @@ const tlsInfoSchema = z.object({
   is_https: z.boolean(),
 });
 
+const downtimeBucketsSchema = z.record(
+  z.string(),
+  z.object({
+    duration_minutes: z.number(),
+  }),
+);
+
 const singleMonitorSchema = z.object({
   id: z.string(),
   name: z.string(),
   description: z.string().nullish(),
   response_time_ms: z.number(),
   age: z.number(),
-  downtimes: z.record(
-    z.string(),
-    z.object({
-      duration_minutes: z.number(),
-    }),
-  ),
+  downtimes: downtimeBucketsSchema,
+  hourly_downtimes: downtimeBucketsSchema.default({}),
   tls: tlsInfoSchema.nullable().optional(),
 });
 
@@ -76,12 +79,8 @@ export const regionSchema = z.object({
       region: z.string(),
       response_time_ms: z.number(),
       age: z.number(),
-      downtimes: z.record(
-        z.string(),
-        z.object({
-          duration_minutes: z.number(),
-        }),
-      ),
+      downtimes: downtimeBucketsSchema,
+      hourly_downtimes: downtimeBucketsSchema.default({}),
     }),
   ),
 });
@@ -105,6 +104,18 @@ export type UptimeData = {
 export type MonitorGroup = UptimeData["monitors"][number];
 export type Incident = IncidentsData["incidents"][number];
 export type AvailabilityStatus = "healthy" | "degraded" | "down";
+export type DowntimeBuckets = Record<string, { duration_minutes: number }>;
+export type DowntimeSource = { hourly_downtimes: DowntimeBuckets };
+
+/** A single bucket in the uptime sparkline, ordered oldest to newest. */
+export type UptimeBucket = {
+  /** Hours before the current UTC bucket: 0 is the newest bucket. */
+  hoursAgo: number;
+  hasData: boolean;
+  availabilityRatio: number;
+  downtimeMinutes: number;
+  status: AvailabilityStatus;
+};
 
 export type SummaryStats = {
   healthy: number;
@@ -123,11 +134,15 @@ export type ServiceEntry = {
 };
 
 export const BASE_URL = import.meta.env.VITE_BASE_URL ?? "";
-const MINUTES_PER_DAY = 24 * 60;
 
-const ROSE_400: [number, number, number] = [251, 113, 133];
-const AMBER_300: [number, number, number] = [252, 211, 77];
-const EMERALD_400: [number, number, number] = [52, 211, 153];
+/**
+ * The single window shared by the sparkline buckets, monitor status, and
+ * service uptime percentage: the current UTC hour plus the previous 23 hours.
+ * Buckets are hourly, oldest (23 hours ago) on the left, current hour on the
+ * right. The current hour is partial.
+ */
+export const UPTIME_WINDOW_HOURS = 24;
+export const MINUTES_PER_HOUR = 60;
 
 export const statusTone: Record<string, string> = {
   healthy: "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/20",
@@ -178,36 +193,110 @@ export function getAvailabilityStatus(
   return "healthy";
 }
 
-export function getAvailabilityRatio(durationMinutes: number) {
-  const downtime = clamp(durationMinutes, 0, MINUTES_PER_DAY);
-  return 1 - downtime / MINUTES_PER_DAY;
+export function getHourlyAvailabilityRatio(downtimeMinutes: number) {
+  const downtime = clamp(downtimeMinutes, 0, MINUTES_PER_HOUR);
+  return 1 - downtime / MINUTES_PER_HOUR;
 }
 
-function interpolateRgbColor(
-  startColor: [number, number, number],
-  endColor: [number, number, number],
-  ratio: number,
-) {
-  const clampedRatio = clamp(ratio, 0, 1);
-  const [red, green, blue] = startColor.map((channel, index) =>
-    Math.round(channel + (endColor[index] - channel) * clampedRatio),
-  );
-  return `rgb(${red} ${green} ${blue})`;
+export function getHourlyDowntimeMinutes(source: DowntimeSource, hoursAgo: number): number | null {
+  const bucket = source.hourly_downtimes?.[String(hoursAgo)];
+  return bucket ? bucket.duration_minutes : null;
 }
 
-export function getAvailabilityBarColor(durationMinutes: number) {
-  return interpolateRgbColor(ROSE_400, EMERALD_400, getAvailabilityRatio(durationMinutes));
-}
-
-export function getStatusBarColor(status: AvailabilityStatus) {
-  switch (status) {
-    case "down":
-      return `rgb(${ROSE_400.join(" ")})`;
-    case "degraded":
-      return `rgb(${AMBER_300.join(" ")})`;
-    default:
-      return `rgb(${EMERALD_400.join(" ")})`;
+/** Total downtime in the shared window. Missing hours are not counted. */
+export function getWindowDowntimeMinutes(source: DowntimeSource): number {
+  let total = 0;
+  for (let hoursAgo = 0; hoursAgo < UPTIME_WINDOW_HOURS; hoursAgo++) {
+    total += getHourlyDowntimeMinutes(source, hoursAgo) ?? 0;
   }
+  return total;
+}
+
+export function getWindowObservedHours(source: DowntimeSource): number {
+  let observed = 0;
+  for (let hoursAgo = 0; hoursAgo < UPTIME_WINDOW_HOURS; hoursAgo++) {
+    if (getHourlyDowntimeMinutes(source, hoursAgo) !== null) observed++;
+  }
+  return observed;
+}
+
+/**
+ * Probe-weighted availability across one or more sources. Downtime and
+ * observed time are summed over every source, so a source without data for an
+ * hour does not get counted as 100% for that hour.
+ */
+export function getWindowAvailability(sources: DowntimeSource[]) {
+  let downtimeMinutes = 0;
+  let observedHours = 0;
+  for (const source of sources) {
+    for (let hoursAgo = 0; hoursAgo < UPTIME_WINDOW_HOURS; hoursAgo++) {
+      const downtime = getHourlyDowntimeMinutes(source, hoursAgo);
+      if (downtime === null) continue;
+      downtimeMinutes += downtime;
+      observedHours++;
+    }
+  }
+
+  return {
+    downtimeMinutes,
+    observedHours,
+    availabilityRatio:
+      observedHours > 0 ? 1 - downtimeMinutes / (observedHours * MINUTES_PER_HOUR) : 1,
+  };
+}
+
+/**
+ * Builds the shared sparkline buckets, oldest to newest. A parent bucket is
+ * down when any child is down (worst child wins) and its height is the mean
+ * child availability. Missing child hours are ignored.
+ */
+export function buildUptimeBuckets(sources: DowntimeSource[], metadata: Metadata): UptimeBucket[] {
+  return Array.from({ length: UPTIME_WINDOW_HOURS }, (_, index) => {
+    const hoursAgo = UPTIME_WINDOW_HOURS - index - 1;
+    const statuses: AvailabilityStatus[] = [];
+    let availabilityTotal = 0;
+    let downtimeTotal = 0;
+
+    for (const source of sources) {
+      const downtime = getHourlyDowntimeMinutes(source, hoursAgo);
+      if (downtime === null) continue;
+      availabilityTotal += getHourlyAvailabilityRatio(downtime);
+      downtimeTotal += downtime;
+      statuses.push(getAvailabilityStatus(downtime, metadata));
+    }
+
+    if (statuses.length === 0) {
+      return {
+        hoursAgo,
+        hasData: false,
+        availabilityRatio: 0,
+        downtimeMinutes: 0,
+        status: "healthy",
+      };
+    }
+
+    return {
+      hoursAgo,
+      hasData: true,
+      availabilityRatio: availabilityTotal / statuses.length,
+      downtimeMinutes: downtimeTotal / statuses.length,
+      status: getWorstStatus(statuses),
+    };
+  });
+}
+
+export function buildMonitorUptimeBuckets(
+  monitor: SingleMonitor,
+  regions: RegionData["monitors"],
+  metadata: Metadata,
+): UptimeBucket[] {
+  return buildUptimeBuckets(regions.length > 0 ? regions : [monitor], metadata);
+}
+
+export function formatBucketAge(hoursAgo: number) {
+  if (hoursAgo === 0) return "Current hour";
+  if (hoursAgo === 1) return "1 hour ago";
+  return `${hoursAgo} hours ago`;
 }
 
 export function formatAvailability(availabilityRatio: number) {

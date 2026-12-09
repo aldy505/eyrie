@@ -1,6 +1,7 @@
 import { useId } from "react";
 import type { Metadata, RegionData, SingleMonitor } from "@/lib/status-dashboard";
 import { UptimeBars } from "@/components/uptime-bars";
+import { buildMonitorUptimeBuckets } from "@/lib/status-dashboard";
 import { getResponseTimeTone } from "@/lib/design-config";
 import { RegionRow } from "./region-row";
 import { summarizeMonitor } from "./monitor-health";
@@ -22,6 +23,7 @@ export function NodeAccordion({
 }: NodeAccordionProps) {
   const detailsId = useId();
   const health = summarizeMonitor(monitor, regions, metadata);
+  const buckets = buildMonitorUptimeBuckets(monitor, regions, metadata);
 
   return (
     <div className={`neobrutalism-node${isOpen ? " open" : ""}`}>
@@ -38,8 +40,7 @@ export function NodeAccordion({
         </span>
 
         <UptimeBars
-          monitor={monitor}
-          metadata={metadata}
+          buckets={buckets}
           className="neobrutalism-node-spark"
           barClassName="neobrutalism-uptime-bars-bar"
           noDataBarClassName="neobrutalism-uptime-bars-nodata"

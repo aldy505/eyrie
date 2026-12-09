@@ -187,13 +187,22 @@ type UptimeDataMonitorMetadata struct {
 	Description null.String
 }
 
+const uptimeHistoryWindowHours = 24
+
+type DowntimeBucket struct {
+	DurationMinutes int `json:"duration_minutes"`
+}
+
+type DowntimeBuckets map[int]DowntimeBucket
+
 type UptimeDataHistorical struct {
 	LatencyMs      int64
 	MonitorAge     int
-	DailyDowntimes map[int]struct {
-		DurationMinutes int `json:"duration_minutes"`
-	}
-	TLS *UptimeDataTLSInfo
+	DailyDowntimes DowntimeBuckets
+	// HourlyDowntimes is keyed by hours ago within the uptime history window:
+	// 0 is the current (possibly partial) UTC hour, 23 is the oldest bucket.
+	HourlyDowntimes DowntimeBuckets
+	TLS             *UptimeDataTLSInfo
 }
 
 type UptimeDataTLSInfo struct {
@@ -208,15 +217,14 @@ type UptimeDataTLSInfo struct {
 }
 
 type UptimeDataHandlerSingleMonitor struct {
-	ID             string      `json:"id"`
-	Name           string      `json:"name"`
-	Description    null.String `json:"description,omitempty"`
-	ResponseTimeMs int64       `json:"response_time_ms"`
-	Age            int         `json:"age"`
-	Downtimes      map[int]struct {
-		DurationMinutes int `json:"duration_minutes"`
-	} `json:"downtimes"`
-	TLS *UptimeDataTLSInfo `json:"tls,omitempty"`
+	ID              string             `json:"id"`
+	Name            string             `json:"name"`
+	Description     null.String        `json:"description,omitempty"`
+	ResponseTimeMs  int64              `json:"response_time_ms"`
+	Age             int                `json:"age"`
+	Downtimes       DowntimeBuckets    `json:"downtimes"`
+	HourlyDowntimes DowntimeBuckets    `json:"hourly_downtimes"`
+	TLS             *UptimeDataTLSInfo `json:"tls,omitempty"`
 }
 
 type UptimeDataHandlerMonitorType string
@@ -245,12 +253,11 @@ type UptimeDataByRegionMetadata struct {
 }
 
 type UptimeDataByRegionMonitor struct {
-	Region         string `json:"region"`
-	ResponseTimeMs int64  `json:"response_time_ms"`
-	Age            int    `json:"age"`
-	Downtimes      map[int]struct {
-		DurationMinutes int `json:"duration_minutes"`
-	} `json:"downtimes"`
+	Region          string          `json:"region"`
+	ResponseTimeMs  int64           `json:"response_time_ms"`
+	Age             int             `json:"age"`
+	Downtimes       DowntimeBuckets `json:"downtimes"`
+	HourlyDowntimes DowntimeBuckets `json:"hourly_downtimes"`
 }
 
 type UptimeDataByRegionResponse struct {
@@ -328,9 +335,8 @@ func (s *Server) buildUptimeDataResponse(ctx context.Context) (UptimeDataHandler
 				}
 				slog.ErrorContext(ctx, "fetching monitor historical", slog.String("monitor_id", monitor.ID), slog.String("error", historicalErr.Error()))
 				historical = UptimeDataHistorical{
-					DailyDowntimes: make(map[int]struct {
-						DurationMinutes int `json:"duration_minutes"`
-					}),
+					DailyDowntimes:  DowntimeBuckets{},
+					HourlyDowntimes: DowntimeBuckets{},
 				}
 			}
 
@@ -359,13 +365,14 @@ func (s *Server) buildUptimeDataResponse(ctx context.Context) (UptimeDataHandler
 
 			historical := m[monitor.ID]
 			groupMonitors = append(groupMonitors, UptimeDataHandlerSingleMonitor{
-				ID:             monitor.ID,
-				Name:           monitor.Name,
-				Description:    monitor.Description,
-				ResponseTimeMs: historical.LatencyMs,
-				Age:            historical.MonitorAge,
-				Downtimes:      historical.DailyDowntimes,
-				TLS:            historical.TLS,
+				ID:              monitor.ID,
+				Name:            monitor.Name,
+				Description:     monitor.Description,
+				ResponseTimeMs:  historical.LatencyMs,
+				Age:             historical.MonitorAge,
+				Downtimes:       historical.DailyDowntimes,
+				HourlyDowntimes: historical.HourlyDowntimes,
+				TLS:             historical.TLS,
 			})
 		}
 
@@ -394,13 +401,14 @@ func (s *Server) buildUptimeDataResponse(ctx context.Context) (UptimeDataHandler
 				Name:        monitor.Name,
 				Description: monitor.Description,
 				Monitors: []UptimeDataHandlerSingleMonitor{{
-					ID:             monitor.ID,
-					Name:           monitor.Name,
-					Description:    monitor.Description,
-					ResponseTimeMs: historical.LatencyMs,
-					Age:            historical.MonitorAge,
-					Downtimes:      historical.DailyDowntimes,
-					TLS:            historical.TLS,
+					ID:              monitor.ID,
+					Name:            monitor.Name,
+					Description:     monitor.Description,
+					ResponseTimeMs:  historical.LatencyMs,
+					Age:             historical.MonitorAge,
+					Downtimes:       historical.DailyDowntimes,
+					HourlyDowntimes: historical.HourlyDowntimes,
+					TLS:             historical.TLS,
 				}},
 			})
 		}
@@ -662,11 +670,10 @@ func (s *Server) fetchFromRawMonitorHistorical(ctx context.Context, monitorId st
 	}
 
 	var uptimeHistorical = UptimeDataHistorical{
-		LatencyMs:  0,
-		MonitorAge: len(dailyBucket),
-		DailyDowntimes: make(map[int]struct {
-			DurationMinutes int `json:"duration_minutes"`
-		}),
+		LatencyMs:       0,
+		MonitorAge:      len(dailyBucket),
+		DailyDowntimes:  DowntimeBuckets{},
+		HourlyDowntimes: DowntimeBuckets{},
 	}
 	// From each bucket, calculate the average latency and downtime
 	for date, historicals := range dailyBucket {
@@ -690,15 +697,14 @@ func (s *Server) fetchFromRawMonitorHistorical(ctx context.Context, monitorId st
 		// The calculation is done by finding the difference in hours between now and the date, then dividing by 24 to get days.
 		now := time.Now().UTC()
 		dailyDowntimesIndex := int(now.Sub(date).Hours() / 24)
-		uptimeHistorical.DailyDowntimes[int(dailyDowntimesIndex)] = struct {
-			DurationMinutes int `json:"duration_minutes"`
-		}{
+		uptimeHistorical.DailyDowntimes[int(dailyDowntimesIndex)] = DowntimeBucket{
 			DurationMinutes: downtimeMinutes,
 		}
 	}
 
 	// Calculate overall average latency
 	uptimeHistorical.LatencyMs = uptimeHistorical.LatencyMs / int64(len(dailyBucket))
+	uptimeHistorical.HourlyDowntimes = summarizeHourlyDowntimesFromRaw(monitorHistoricals, monitorConfig.IsSuccessfulStatus, time.Now().UTC())
 
 	// Fetch TLS info from the latest row
 	tlsInfo, tlsErr := s.fetchLatestTLSInfo(ctx, monitorId)
@@ -767,7 +773,33 @@ func (s *Server) fetchFromAggregateMonitorHistorical(ctx context.Context, monito
 		return UptimeDataHistorical{}, fmt.Errorf("no aggregate data found for monitor %s", monitorId)
 	}
 
-	return summarizeUptimeHistoricalAggregates(aggregates), nil
+	summary := summarizeUptimeHistoricalAggregates(aggregates)
+	hourlyDowntimes, err := s.fetchHourlyMonitorDowntimes(ctx, monitorId)
+	if err != nil {
+		return UptimeDataHistorical{}, fmt.Errorf("loading hourly aggregate monitor data: %w", err)
+	}
+	summary.HourlyDowntimes = hourlyDowntimes
+	return summary, nil
+}
+
+func (s *Server) fetchHourlyMonitorDowntimes(ctx context.Context, monitorID string) (DowntimeBuckets, error) {
+	now := time.Now().UTC()
+	start, end := uptimeWindowBounds(now)
+	rows, err := s.db.HourlyAggregatesBetween(ctx, monitorID, start, end)
+	if err != nil {
+		return nil, err
+	}
+	return summarizeHourlyMonitorAggregates(rows, now), nil
+}
+
+func (s *Server) fetchHourlyRegionDowntimes(ctx context.Context, monitorID string) (map[string]DowntimeBuckets, error) {
+	now := time.Now().UTC()
+	start, end := uptimeWindowBounds(now)
+	rows, err := s.db.RegionHourlyAggregatesBetween(ctx, monitorID, start, end)
+	if err != nil {
+		return nil, err
+	}
+	return summarizeHourlyRegionAggregates(rows, now), nil
 }
 
 func (s *Server) fetchMonitorHistoricalGroupedByRegion(ctx context.Context, monitorId string) ([]UptimeDataByRegionMonitor, error) {
@@ -808,7 +840,19 @@ func (s *Server) fetchMonitorHistoricalGroupedByRegionFromAggregates(ctx context
 		return nil, fmt.Errorf("no aggregate data found for monitor %s", monitorId)
 	}
 
-	return summarizeRegionHistoricalAggregates(aggregates), nil
+	regions := summarizeRegionHistoricalAggregates(aggregates)
+	hourlyByRegion, err := s.fetchHourlyRegionDowntimes(ctx, monitorId)
+	if err != nil {
+		return nil, fmt.Errorf("loading hourly region aggregate monitor data: %w", err)
+	}
+	for index := range regions {
+		buckets, ok := hourlyByRegion[regions[index].Region]
+		if !ok {
+			buckets = DowntimeBuckets{}
+		}
+		regions[index].HourlyDowntimes = buckets
+	}
+	return regions, nil
 }
 
 func (s *Server) fetchMonitorHistoricalGroupedByRegionRaw(ctx context.Context, monitorId string) (map[string][]MonitorHistorical, error) {

@@ -1,26 +1,24 @@
-import type { Metadata, SingleMonitor } from "@/lib/status-dashboard";
+import type { UptimeBucket } from "@/lib/status-dashboard";
 import {
   clamp,
   formatAvailability,
+  formatBucketAge,
+  formatDowntime,
   formatStatus,
-  getAvailabilityRatio,
-  getAvailabilityStatus,
 } from "@/lib/status-dashboard";
 
 type UptimeBarsProps = {
-  monitor: SingleMonitor;
-  metadata: Metadata;
+  buckets: UptimeBucket[];
   /** Outer wrapper (spacing, overflow behavior). */
   className?: string;
   /** Applied to every data bar; pair with a status class for coloring. */
   barClassName?: string;
-  /** Applied to bars before the monitor existed. */
+  /** Applied to bars with no bucket data. */
   noDataBarClassName?: string;
 };
 
 export function UptimeBars({
-  monitor,
-  metadata,
+  buckets,
   className,
   barClassName,
   noDataBarClassName,
@@ -31,41 +29,42 @@ export function UptimeBars({
       style={{
         display: "grid",
         gridAutoFlow: "column",
-        gridAutoColumns: "1fr",
+        gridAutoColumns: "minmax(0, 1fr)",
         alignItems: "end",
         height: 16,
         columnGap: "var(--uptime-bars-gap, 1px)",
       }}
     >
-      {Array.from({ length: metadata.retention_days }).map((_, index) => {
-        const colorStartsAt = metadata.retention_days - monitor.age;
-        if (index < colorStartsAt) {
+      {buckets.map((bucket) => {
+        if (!bucket.hasData) {
           return (
             <div
-              key={index}
+              key={bucket.hoursAgo}
               className={noDataBarClassName}
               style={{ minHeight: 4 }}
-              title="No data"
+              title={`No data • ${formatBucketAge(bucket.hoursAgo)}`}
             />
           );
         }
 
-        const downtimeIndex = metadata.retention_days - index - 1;
-        const downtimeMinutes = monitor.downtimes[downtimeIndex]?.duration_minutes ?? 0;
-        const availabilityRatio = getAvailabilityRatio(downtimeMinutes);
-        const availabilityStatus = getAvailabilityStatus(downtimeMinutes, metadata);
         const title = [
-          formatStatus(availabilityStatus),
-          `Availability: ${formatAvailability(availabilityRatio)}`,
-          `Downtime: ${downtimeMinutes} minutes`,
+          formatStatus(bucket.status),
+          formatBucketAge(bucket.hoursAgo),
+          `Availability: ${formatAvailability(bucket.availabilityRatio)}`,
+          `Downtime: ${formatDowntime(Math.round(bucket.downtimeMinutes))}`,
         ].join(" • ");
 
         return (
           <div
-            key={index}
-            className={barClassName ? `${barClassName} ${availabilityStatus}` : availabilityStatus}
+            key={bucket.hoursAgo}
+            className={barClassName ? `${barClassName} ${bucket.status}` : bucket.status}
             style={{
-              height: `${Math.round(clamp(availabilityRatio, 0.25, 1) * 100)}%`,
+              // A down bucket stays full height so a sustained outage reads as
+              // one continuous red run instead of a row of short red slivers.
+              height:
+                bucket.status === "down"
+                  ? "100%"
+                  : `${Math.round(clamp(bucket.availabilityRatio, 0.25, 1) * 100)}%`,
               minHeight: 4,
             }}
             title={title}

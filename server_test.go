@@ -1791,3 +1791,114 @@ func TestMonitorIncidentsHandlerNormalizesNullAffectedRegions(t *testing.T) {
 		t.Fatalf("expected empty affected regions slice, got %#v", got)
 	}
 }
+
+func TestServer_UptimeDataByRegionHandler_IncludesHourlyDowntimes(t *testing.T) {
+	requireTestDB(t)
+	monitorID := "test-region-hourly-monitor"
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("failed to get db connection: %v", err)
+		}
+		defer conn.Close()
+		for _, statement := range []string{
+			`DELETE FROM monitor_historical WHERE monitor_id = ?`,
+			`DELETE FROM monitor_historical_hourly_aggregate WHERE monitor_id = ?`,
+			`DELETE FROM monitor_historical_hourly_region_aggregate WHERE monitor_id = ?`,
+			`DELETE FROM monitor_historical_daily_aggregate WHERE monitor_id = ?`,
+			`DELETE FROM monitor_historical_region_daily_aggregate WHERE monitor_id = ?`,
+		} {
+			if _, err := conn.ExecContext(ctx, statement, monitorID); err != nil {
+				t.Fatalf("failed to clean up hourly test data: %v", err)
+			}
+		}
+	})
+
+	monitorConfig := MonitorConfig{
+		Monitors: []Monitor{{
+			ID:                  monitorID,
+			Name:                "Hourly Region Monitor",
+			ExpectedStatusCodes: []int{200},
+		}},
+	}
+	ingesterWorker := &IngesterWorker{
+		db:            db,
+		subscriber:    nil,
+		monitorConfig: monitorConfig,
+		shutdown:      make(chan struct{}),
+	}
+
+	// us-east-1 fails half of the current hour; us-west-2 stays healthy.
+	for i := range 4 {
+		statusCode := 200
+		if i < 2 {
+			statusCode = 500
+		}
+		if err := ingesterWorker.ingestMonitorHistorical(t.Context(), CheckerSubmissionRequest{
+			MonitorID:  monitorID,
+			LatencyMs:  100,
+			StatusCode: statusCode,
+			Timestamp:  currentHour.Add(time.Minute * time.Duration(i)),
+			Timings:    CheckerTraceTimings{},
+		}, "us-east-1"); err != nil {
+			t.Fatalf("failed to ingest us-east-1 submission: %v", err)
+		}
+	}
+	for i := range 4 {
+		if err := ingesterWorker.ingestMonitorHistorical(t.Context(), CheckerSubmissionRequest{
+			MonitorID:  monitorID,
+			LatencyMs:  150,
+			StatusCode: 200,
+			Timestamp:  currentHour.Add(time.Minute * time.Duration(i)),
+			Timings:    CheckerTraceTimings{},
+		}, "us-west-2"); err != nil {
+			t.Fatalf("failed to ingest us-west-2 submission: %v", err)
+		}
+	}
+	if err := ingesterWorker.aggregateDailyMonitorHistorical(t.Context(), monitorID, currentHour); err != nil {
+		t.Fatalf("failed to aggregate hourly and daily region data: %v", err)
+	}
+
+	server := &Server{
+		db:            db,
+		serverConfig:  ServerConfig{},
+		monitorConfig: monitorConfig,
+	}
+	req := httptest.NewRequest(http.MethodGet, "/uptime-data-by-region?monitorId="+monitorID, nil)
+	w := httptest.NewRecorder()
+	server.UptimeDataByRegionHandler(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected status code %d, got %d; body: %s", http.StatusOK, w.Code, w.Body.String())
+	}
+
+	var response UptimeDataByRegionResponse
+	if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+
+	byRegion := make(map[string]UptimeDataByRegionMonitor, len(response.Monitors))
+	for _, monitor := range response.Monitors {
+		byRegion[monitor.Region] = monitor
+	}
+
+	east, ok := byRegion["us-east-1"]
+	if !ok {
+		t.Fatal("expected us-east-1 in response")
+	}
+	if got := east.HourlyDowntimes[0].DurationMinutes; got != 30 {
+		t.Errorf("expected us-east-1 current hour to have 30 downtime minutes, got %d", got)
+	}
+
+	west, ok := byRegion["us-west-2"]
+	if !ok {
+		t.Fatal("expected us-west-2 in response")
+	}
+	if got := west.HourlyDowntimes[0].DurationMinutes; got != 0 {
+		t.Errorf("expected us-west-2 current hour to have 0 downtime minutes, got %d", got)
+	}
+}

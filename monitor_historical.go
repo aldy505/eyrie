@@ -33,6 +33,25 @@ type MonitorHistorical struct {
 	CreatedAt                 time.Time   `db:"created_at"`
 }
 
+type MonitorHistoricalHourlyAggregate struct {
+	MonitorID    string    `db:"monitor_id"`
+	BucketStart  time.Time `db:"bucket_start"`
+	AvgLatencyMs int       `db:"avg_latency_ms"`
+	MinLatencyMs int       `db:"min_latency_ms"`
+	MaxLatencyMs int       `db:"max_latency_ms"`
+	SuccessRate  int       `db:"success_rate"`
+}
+
+type MonitorHistoricalRegionHourlyAggregate struct {
+	MonitorID    string    `db:"monitor_id"`
+	Region       string    `db:"region"`
+	BucketStart  time.Time `db:"bucket_start"`
+	AvgLatencyMs int       `db:"avg_latency_ms"`
+	MinLatencyMs int       `db:"min_latency_ms"`
+	MaxLatencyMs int       `db:"max_latency_ms"`
+	SuccessRate  int       `db:"success_rate"`
+}
+
 type MonitorHistoricalDailyAggregate struct {
 	MonitorID    string    `db:"monitor_id"`
 	Region       string    `db:"region"`

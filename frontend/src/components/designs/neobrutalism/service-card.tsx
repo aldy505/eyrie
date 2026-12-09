@@ -1,6 +1,5 @@
-import type { Metadata, RegionData, UptimeData } from "@/lib/status-dashboard";
-import { formatAvailability, getAvailabilityRatio } from "@/lib/status-dashboard";
-import { getTodayDowntimeMinutes } from "@/lib/design-config";
+import type { DowntimeSource, Metadata, RegionData, UptimeData } from "@/lib/status-dashboard";
+import { formatAvailability, getWindowAvailability } from "@/lib/status-dashboard";
 import { NodeAccordion } from "./node-accordion";
 
 type ServiceCardProps = {
@@ -18,25 +17,11 @@ export function ServiceCard({
   openIds,
   onToggleNode,
 }: ServiceCardProps) {
-  let totalDowntime = 0;
-  let probeCount = 0;
-
-  for (const monitor of service.monitors) {
+  const sources = service.monitors.flatMap((monitor): DowntimeSource[] => {
     const regions = regionMap[monitor.id] ?? [];
-    if (regions.length === 0) {
-      totalDowntime += monitor.downtimes["0"]?.duration_minutes ?? 0;
-      probeCount++;
-      continue;
-    }
-
-    for (const region of regions) {
-      totalDowntime += getTodayDowntimeMinutes(region);
-      probeCount++;
-    }
-  }
-
-  const avgDowntime = probeCount > 0 ? totalDowntime / probeCount : 0;
-  const availability = formatAvailability(getAvailabilityRatio(avgDowntime));
+    return regions.length > 0 ? regions : [monitor];
+  });
+  const availability = formatAvailability(getWindowAvailability(sources).availabilityRatio);
 
   return (
     <section className="neobrutalism-service-card">

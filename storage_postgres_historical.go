@@ -339,6 +339,73 @@ func (s *PostgresStore) AggregateDaily(ctx context.Context, monitorID string, da
 	return nil
 }
 
+func (s *PostgresStore) HourlyAggregatesBetween(ctx context.Context, monitorID string, start time.Time, end time.Time) ([]MonitorHistoricalHourlyAggregate, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT monitor_id, bucket_start, avg_latency_ms, min_latency_ms, max_latency_ms, success_rate
+		FROM monitor_historical_hourly_aggregate
+		WHERE monitor_id = $1 AND bucket_start >= $2 AND bucket_start < $3
+		ORDER BY bucket_start ASC
+	`, monitorID, start.UTC(), end.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("querying hourly monitor aggregates: %w", err)
+	}
+	defer rows.Close()
+
+	var aggregates []MonitorHistoricalHourlyAggregate
+	for rows.Next() {
+		var aggregate MonitorHistoricalHourlyAggregate
+		if err := rows.Scan(
+			&aggregate.MonitorID,
+			&aggregate.BucketStart,
+			&aggregate.AvgLatencyMs,
+			&aggregate.MinLatencyMs,
+			&aggregate.MaxLatencyMs,
+			&aggregate.SuccessRate,
+		); err != nil {
+			return nil, fmt.Errorf("scanning hourly monitor aggregate: %w", err)
+		}
+		aggregates = append(aggregates, aggregate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating hourly monitor aggregates: %w", err)
+	}
+	return aggregates, nil
+}
+
+func (s *PostgresStore) RegionHourlyAggregatesBetween(ctx context.Context, monitorID string, start time.Time, end time.Time) ([]MonitorHistoricalRegionHourlyAggregate, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT monitor_id, region, bucket_start, avg_latency_ms, min_latency_ms, max_latency_ms, success_rate
+		FROM monitor_historical_hourly_region_aggregate
+		WHERE monitor_id = $1 AND bucket_start >= $2 AND bucket_start < $3
+		ORDER BY bucket_start ASC
+	`, monitorID, start.UTC(), end.UTC())
+	if err != nil {
+		return nil, fmt.Errorf("querying hourly region aggregates: %w", err)
+	}
+	defer rows.Close()
+
+	var aggregates []MonitorHistoricalRegionHourlyAggregate
+	for rows.Next() {
+		var aggregate MonitorHistoricalRegionHourlyAggregate
+		if err := rows.Scan(
+			&aggregate.MonitorID,
+			&aggregate.Region,
+			&aggregate.BucketStart,
+			&aggregate.AvgLatencyMs,
+			&aggregate.MinLatencyMs,
+			&aggregate.MaxLatencyMs,
+			&aggregate.SuccessRate,
+		); err != nil {
+			return nil, fmt.Errorf("scanning hourly region aggregate: %w", err)
+		}
+		aggregates = append(aggregates, aggregate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating hourly region aggregates: %w", err)
+	}
+	return aggregates, nil
+}
+
 func (s *PostgresStore) MonitorIDsSince(ctx context.Context, since time.Time) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT monitor_id
