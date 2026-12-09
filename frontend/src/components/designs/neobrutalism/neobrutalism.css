@@ -172,8 +172,9 @@
 }
 
 .neobrutalism-node-summary {
+  --nb-spark-width: 96px;
   display: grid;
-  grid-template-columns: minmax(0, auto) minmax(80px, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) var(--nb-spark-width) auto;
   grid-template-areas: "heading spark meta";
   align-items: center;
   gap: 12px;
@@ -236,7 +237,7 @@
 
 .neobrutalism-node-spark {
   grid-area: spark;
-  display: block;
+  width: var(--nb-spark-width);
   min-width: 0;
 }
 
@@ -372,7 +373,7 @@
 }
 
 .neobrutalism-uptime-bars-bar {
-  min-width: 1px;
+  min-width: 0;
 }
 
 .neobrutalism-uptime-bars-bar.healthy {
@@ -386,7 +387,7 @@
 }
 
 .neobrutalism-uptime-bars-nodata {
-  min-width: 1px;
+  min-width: 0;
   background: var(--nb-muted);
   opacity: 0.22;
 }

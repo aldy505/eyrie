@@ -124,6 +124,10 @@ Task queues drive worker pipelines:
 
 ## Frontend
 - Vite app under `frontend/`.
+- The uptime sparkline, node health, and service availability use one shared window: the current UTC hour plus the previous 23 hours (24 hourly buckets, oldest on the left, current partial hour on the right).
+  - `/uptime-data` and `/uptime-data-by-region` expose `hourly_downtimes`, keyed by hours ago (`0` = current hour, `23` = oldest).
+  - Each hourly bucket is converted from `success_rate` to downtime minutes scaled to a 60-minute hour; the current hour is partial.
+  - A parent bucket is down when any child probe is down (`worst child wins`); its height is the mean child availability. The service percentage is probe-weighted over the same buckets.
 - Built output goes to `frontend/dist` and is embedded by Go:
   - `//go:embed frontend/dist` in `server.go`.
 - This means **`frontend/dist` must exist before `go test` / `go build`** unless build tags/embedding change.
@@ -166,6 +170,7 @@ npm run dev
 - Without `TEST_DATABASE_URL`, database integration tests skip and pure unit tests still run.
 
 ### Frontend (in `frontend/`)
+- `npm run test` (vitest)
 - `npm run lint` (oxlint)
 - `npm run format` (oxfmt)
 - `npm run build` (tsc + Vite)

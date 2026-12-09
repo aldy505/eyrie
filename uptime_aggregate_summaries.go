@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -17,11 +18,84 @@ func daysAgo(now time.Time, date time.Time) int {
 	return int(utcDayStart(now).Sub(utcDayStart(date)) / (24 * time.Hour))
 }
 
+// uptimeWindowBounds returns the UTC hour buckets covered by the uptime
+// history window: the current (possibly partial) hour plus the previous
+// uptimeHistoryWindowHours-1 hours.
+func uptimeWindowBounds(now time.Time) (time.Time, time.Time) {
+	currentHour := now.UTC().Truncate(time.Hour)
+	start := currentHour.Add(-(uptimeHistoryWindowHours - 1) * time.Hour)
+	return start, start.Add(uptimeHistoryWindowHours * time.Hour)
+}
+
+func hourlyDowntimeMinutes(successRate int) int {
+	rate := min(max(successRate, 0), 100)
+	return int(math.Round(float64(100-rate) * 60 / 100))
+}
+
+func bucketHoursAgo(now time.Time, bucketStart time.Time) (int, bool) {
+	hoursAgo := int(now.UTC().Truncate(time.Hour).Sub(bucketStart.UTC().Truncate(time.Hour)) / time.Hour)
+	if hoursAgo < 0 || hoursAgo >= uptimeHistoryWindowHours {
+		return 0, false
+	}
+	return hoursAgo, true
+}
+
+func summarizeHourlyMonitorAggregates(rows []MonitorHistoricalHourlyAggregate, now time.Time) DowntimeBuckets {
+	buckets := make(DowntimeBuckets, len(rows))
+	for _, row := range rows {
+		hoursAgo, ok := bucketHoursAgo(now, row.BucketStart)
+		if !ok {
+			continue
+		}
+		buckets[hoursAgo] = DowntimeBucket{DurationMinutes: hourlyDowntimeMinutes(row.SuccessRate)}
+	}
+	return buckets
+}
+
+func summarizeHourlyRegionAggregates(rows []MonitorHistoricalRegionHourlyAggregate, now time.Time) map[string]DowntimeBuckets {
+	bucketsByRegion := make(map[string]DowntimeBuckets)
+	for _, row := range rows {
+		hoursAgo, ok := bucketHoursAgo(now, row.BucketStart)
+		if !ok {
+			continue
+		}
+		buckets, exists := bucketsByRegion[row.Region]
+		if !exists {
+			buckets = make(DowntimeBuckets)
+			bucketsByRegion[row.Region] = buckets
+		}
+		buckets[hoursAgo] = DowntimeBucket{DurationMinutes: hourlyDowntimeMinutes(row.SuccessRate)}
+	}
+	return bucketsByRegion
+}
+
+// summarizeHourlyDowntimesFromRaw is the raw-data fallback used when hourly
+// aggregates are unavailable. Each failed probe is treated as one minute of
+// downtime, matching the legacy daily fallback, capped at the hour length.
+func summarizeHourlyDowntimesFromRaw(rows []MonitorHistorical, isSuccessful func(statusCode int, explicitSuccess bool) bool, now time.Time) DowntimeBuckets {
+	failuresByHour := make(map[time.Time]int)
+	for _, row := range rows {
+		if isSuccessful(row.StatusCode, row.Success) {
+			continue
+		}
+		failuresByHour[row.CreatedAt.UTC().Truncate(time.Hour)]++
+	}
+
+	buckets := make(DowntimeBuckets, len(failuresByHour))
+	for bucketStart, failures := range failuresByHour {
+		hoursAgo, ok := bucketHoursAgo(now, bucketStart)
+		if !ok {
+			continue
+		}
+		buckets[hoursAgo] = DowntimeBucket{DurationMinutes: min(failures, 60)}
+	}
+	return buckets
+}
+
 func summarizeUptimeHistoricalAggregates(rows []MonitorHistoricalDailyAggregate) UptimeDataHistorical {
 	summary := UptimeDataHistorical{
-		DailyDowntimes: make(map[int]struct {
-			DurationMinutes int `json:"duration_minutes"`
-		}),
+		DailyDowntimes:  DowntimeBuckets{},
+		HourlyDowntimes: DowntimeBuckets{},
 	}
 
 	var totalLatency int64
@@ -29,9 +103,7 @@ func summarizeUptimeHistoricalAggregates(rows []MonitorHistoricalDailyAggregate)
 	for _, row := range rows {
 		summary.MonitorAge++
 		totalLatency += int64(row.AvgLatencyMs)
-		summary.DailyDowntimes[daysAgo(now, row.Date)] = struct {
-			DurationMinutes int `json:"duration_minutes"`
-		}{
+		summary.DailyDowntimes[daysAgo(now, row.Date)] = DowntimeBucket{
 			DurationMinutes: (100 - row.SuccessRate) * 1440 / 100,
 		}
 	}
@@ -51,19 +123,16 @@ func summarizeRegionHistoricalAggregates(rows []MonitorHistoricalRegionDailyAggr
 		monitor, ok := monitorsByRegion[row.Region]
 		if !ok {
 			monitor = &UptimeDataByRegionMonitor{
-				Region: row.Region,
-				Downtimes: make(map[int]struct {
-					DurationMinutes int `json:"duration_minutes"`
-				}),
+				Region:          row.Region,
+				Downtimes:       DowntimeBuckets{},
+				HourlyDowntimes: DowntimeBuckets{},
 			}
 			monitorsByRegion[row.Region] = monitor
 		}
 
 		monitor.Age++
 		monitor.ResponseTimeMs += int64(row.AvgLatencyMs)
-		monitor.Downtimes[daysAgo(now, row.Date)] = struct {
-			DurationMinutes int `json:"duration_minutes"`
-		}{
+		monitor.Downtimes[daysAgo(now, row.Date)] = DowntimeBucket{
 			DurationMinutes: (100 - row.SuccessRate) * 1440 / 100,
 		}
 	}
@@ -125,11 +194,11 @@ func summarizeUptimeRegionHistoricalRows(regionData map[string][]MonitorHistoric
 		}
 
 		regionMonitor := UptimeDataByRegionMonitor{
-			Region: region,
-			Downtimes: make(map[int]struct {
-				DurationMinutes int `json:"duration_minutes"`
-			}),
+			Region:          region,
+			Downtimes:       DowntimeBuckets{},
+			HourlyDowntimes: DowntimeBuckets{},
 		}
+		failuresByHour := make(map[time.Time]int)
 
 		for date, dayHistoricals := range dailyBucket {
 			var totalLatency int64
@@ -141,6 +210,7 @@ func summarizeUptimeRegionHistoricalRows(regionData map[string][]MonitorHistoric
 				totalChecks++
 				if !isSuccessful(mh.StatusCode, mh.Success) {
 					downtimeMinutes += 1
+					failuresByHour[mh.CreatedAt.UTC().Truncate(time.Hour)]++
 				}
 			}
 
@@ -149,9 +219,7 @@ func summarizeUptimeRegionHistoricalRows(regionData map[string][]MonitorHistoric
 			}
 
 			regionMonitor.ResponseTimeMs += totalLatency / totalChecks
-			regionMonitor.Downtimes[daysAgo(now, date)] = struct {
-				DurationMinutes int `json:"duration_minutes"`
-			}{
+			regionMonitor.Downtimes[daysAgo(now, date)] = DowntimeBucket{
 				DurationMinutes: downtimeMinutes,
 			}
 			regionMonitor.Age++
@@ -159,6 +227,14 @@ func summarizeUptimeRegionHistoricalRows(regionData map[string][]MonitorHistoric
 
 		if regionMonitor.Age > 0 {
 			regionMonitor.ResponseTimeMs /= int64(regionMonitor.Age)
+		}
+
+		for bucketStart, failures := range failuresByHour {
+			hoursAgo, ok := bucketHoursAgo(now, bucketStart)
+			if !ok {
+				continue
+			}
+			regionMonitor.HourlyDowntimes[hoursAgo] = DowntimeBucket{DurationMinutes: min(failures, 60)}
 		}
 
 		monitors = append(monitors, regionMonitor)

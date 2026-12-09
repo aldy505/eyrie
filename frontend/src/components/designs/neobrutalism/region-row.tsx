@@ -1,6 +1,6 @@
 import type { Metadata, RegionData } from "@/lib/status-dashboard";
-import { getTodayDowntimeMinutes, getRegionStatus, getResponseTimeTone } from "@/lib/design-config";
-import { formatDowntime } from "@/lib/status-dashboard";
+import { getRegionStatus, getResponseTimeTone } from "@/lib/design-config";
+import { formatDowntime, getWindowDowntimeMinutes } from "@/lib/status-dashboard";
 
 type RegionRowProps = {
   region: RegionData["monitors"][number];
@@ -11,7 +11,7 @@ type RegionRowProps = {
 export function RegionRow({ region, metadata, isLast }: RegionRowProps) {
   const status = getRegionStatus(region, metadata);
   const tone = getResponseTimeTone(region.response_time_ms);
-  const downtime = getTodayDowntimeMinutes(region);
+  const downtime = getWindowDowntimeMinutes(region);
 
   return (
     <div className="neobrutalism-region-row">
