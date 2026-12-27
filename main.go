@@ -88,11 +88,10 @@ func main() {
 		if err := sentry.Init(sentry.ClientOptions{
 			Dsn:              serverConfig.Sentry.Dsn,
 			SampleRate:       serverConfig.Sentry.ErrorSampleRate,
-			EnableTracing:    true,
+			EnableTracing:    serverConfig.Sentry.TracesSampleRate != 0,
 			TracesSampleRate: serverConfig.Sentry.TracesSampleRate,
 			EnableLogs:       !serverConfig.Sentry.DisableLogs,
 			DisableMetrics:   serverConfig.Sentry.DisableMetrics,
-			AttachStacktrace: true,
 			Debug:            serverConfig.Sentry.Debug,
 			Release:          Version,
 		}); err != nil {
@@ -301,11 +300,10 @@ func main() {
 		if err := sentry.Init(sentry.ClientOptions{
 			Dsn:              checkerConfig.Sentry.Dsn,
 			SampleRate:       checkerConfig.Sentry.ErrorSampleRate,
-			EnableTracing:    true,
+			EnableTracing:    checkerConfig.Sentry.TracesSampleRate != 0,
 			TracesSampleRate: checkerConfig.Sentry.TracesSampleRate,
 			EnableLogs:       !checkerConfig.Sentry.DisableLogs,
 			DisableMetrics:   checkerConfig.Sentry.DisableMetrics,
-			AttachStacktrace: true,
 			Debug:            checkerConfig.Sentry.Debug,
 			Release:          Version,
 		}); err != nil {
